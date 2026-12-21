@@ -2,4 +2,8 @@
 
 make new
 
-day1V3
+day1V3 
+
+$-here to type
+/-global
+/x-
