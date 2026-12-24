@@ -10,12 +10,13 @@ from mediapipe.tasks.python import vision
 MIN_AREA = 300      # 공으로 인정할 최소 contour 면적 (작은 초록 노이즈 무시)
 EDGE_OUT = 30       # 공이 사라진 위치가 가장자리에서 이 픽셀 이내면 "화면 밖"
 EDGE_IN = 60        # 이 픽셀보다 안쪽으로 들어와야 "돌아옴" (경계에서 중복 카운팅 방지)
-HAND_EDGE = 80      # 오른손용 가장자리 폭 (손은 반쯤 나가면 검출이 끊기므로 더 넓게)
+HAND_EDGE = 80 
+HAND_EDGE_IN = 120     # 오른손용 가장자리 폭 (손은 반쯤 나가면 검출이 끊기므로 더 넓게)
 MISS_FRAMES = 5     # 연속으로 이만큼 안 보여야 "화면 밖" 판정
 TOUCH_FRAMES = 3    # 연속으로 이만큼 닿아야 오염 판정 (순간적인 오검출 무시)
 
 
-# --------------- OpenCV Kalman Filter 설정 (object_tracking_cv.py와 동일) ---------------
+# --------------- OpenCV Kalman Filter 설정 (object_tracking_cv.py) ---------------
 # 상태 벡터: [x, y, vx, vy]
 # 측정 벡터: [x, y]
 def create_kalman():
@@ -100,7 +101,7 @@ green_upper = np.array([230, 115, 180], dtype=np.uint8)
 kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
 # --------------- MediaPipe 손 검출 설정 (handtest.py와 동일) ---------------
-base_option = python.BaseOptions(model_asset_path="src/models/MediaPipe/hand_landmarker.task")
+base_option = python.BaseOptions(model_asset_path="day2~10/src/models/MediaPipe/hand_landmarker.task")
 options = vision.HandLandmarkerOptions(base_options=base_option, num_hands=2)
 hand_detector = vision.HandLandmarker.create_from_options(options)
 connections = vision.HandLandmarksConnections.HAND_CONNECTIONS
@@ -123,6 +124,11 @@ right_out = True
 right_pos = (0, 0)
 right_miss = 0
 
+# --------------- left 상태 변수 ---------------
+
+left_pos = None
+left_miss = 0
+
 # --------------- 판정 변수 ---------------
 tool_count = 0          # 사용도구
 contam_count = 0        # 오염 판정 횟수
@@ -135,31 +141,20 @@ hold = False            # 홀드/프리
 
 # =============== 카메라 설정 (둘 중 하나만 사용) ===============
 # [Jetson CSI 카메라] - 기본
-#pipeline = (
-    #"nvarguscamerasrc sensor-id=0 ! "
-    #"video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
-    #"nvvidconv ! "
-    #"video/x-raw, format=BGRx ! "
-    #"videoconvert ! "
-    #"video/x-raw, format=BGR ! "
-    #"queue leaky=downstream max-size-buffers=1 ! "
-    #"appsink drop=true max-buffers=1 sync=false"
-#)
-#cap = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
-#FLIP = 0  # 상하 반전
-
-# [Windows 웹캠] - 사용할 때 위 Jetson 부분을 주석 처리하고 아래 두 줄의 주석을 해제
-
 pipeline = (
-    "v4l2src device=/dev/video0 ! "
-    "video/x-raw,format=YUY2,width=640,height=480,framerate=30/1 ! "
-    "videoconvert ! video/x-raw,format=BGR ! "
-    "queue leaky=downstream max-size-buffers=1 "
-    "max-size-bytes=0 max-size-time=0 ! "
-    "appsink drop=true max-buffers=1 sync=false"
+    "nvarguscamerasrc sensor-id=0 ! "
+    "video/x-raw(memory:NVMM), width=1280, height=720, framerate=30/1 ! "
+    "nvvidconv ! "
+    "video/x-raw, format=BGRx ! "
+    "videoconvert ! "
+    "video/x-raw, format=BGR ! "
+    "appsink"
 )
-cap = cv2.VideoCapture(0)
-FLIP = 1  # 좌우 반전
+
+cap = cv2.VideoCapture(pipeline, cv2.CAP_GSTREAMER)
+FLIP = 1
+
+
 
 
 while True:
@@ -227,17 +222,20 @@ while True:
     if right_hand is not None:
         # TODO: 화면 밖에서 돌아온 오른손의 상태 초기화
         if right_out:
-            right_out = False
-            right_back = True
-            reset_kalman(hand_kalman, right_hand[9])
-        update_kalman(hand_kalman, right_hand[9])
+            if not near_edge(right_hand[9], w, h, HAND_EDGE_IN):
+                right_out = False
+                right_back = True
+                reset_kalman(hand_kalman, right_hand[9])
+
+        else:
+            update_kalman(hand_kalman, right_hand[9])
         right_pos = right_hand[9]
         right_miss = 0
     elif not right_out:
         # TODO: 안 보이면 Prediction만 수행하여 화면 밖으로 나갔는지 확인
         right_pos = update_kalman(hand_kalman, None)
         right_miss += 1
-        if right_miss >= MISS_FRAMES and near_edge(right_pos, w, h, HAND_EDGE):
+        if (right_miss >= MISS_FRAMES and near_edge(right_pos, w, h, HAND_EDGE)) or right_miss>= MISS_FRAMES *3:
             right_out = True
 
     # =============== TODO: 4. 공 추적 (화면 이탈 / 복귀 / 가려짐) ===============
@@ -293,7 +291,7 @@ while True:
 
     # =============== TODO: 6. 오염 판정 ===============
     # TODO: 오른손과 공이 모두 화면 밖으로 나갔다 돌아오면 오염 해제
-    if contaminated and right_back and ball_back:
+    if contaminated and right_back:
         contaminated = False
 
     # TODO: 오른손 또는 공이 왼손에 닿았는지 확인
@@ -327,8 +325,6 @@ while True:
     if not ball_out:
         if contaminated:
             ball_color = RED
-        elif center is None:
-            ball_color = BLUE
         else:
             ball_color = GREEN
         cv2.circle(frame, ball_pos, radius, ball_color, 3)
@@ -344,6 +340,8 @@ while True:
         cv2.putText(frame, text, (w - text_w - 20, 35 + i * 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
 
     cv2.imshow("Tool Check", frame)
+    cv2.imshow("Ball_mask", ball_mask)
+    
 
     # TODO: while loop rate (FPS) 설정
     time.sleep(max(1. / 25 - (time.time() - start), 0))
